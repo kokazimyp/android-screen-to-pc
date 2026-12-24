@@ -1,0 +1,13 @@
+# личные настройки (IP/порты устройства)
+settings.json
+
+# сторонние бинарники scrcpy (скачиваются отдельно, см. README)
+tools/
+
+# артефакты сборки
+dist/
+build_out/
+build/
+__pycache__/
+*.pyc
+*.spec

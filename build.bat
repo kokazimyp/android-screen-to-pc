@@ -1,0 +1,18 @@
+@echo off
+rem Сборка PhoneScreen.exe (PyInstaller) и портативной папки dist\PhoneScreen
+cd /d "%~dp0"
+
+python -m PyInstaller --noconfirm --clean --onefile --noconsole --name PhoneScreen ^
+  --icon app.ico --collect-all customtkinter ^
+  --distpath build_out\dist --workpath build_out\work --specpath build_out\spec main.py
+if errorlevel 1 exit /b 1
+
+if not exist "dist\PhoneScreen\tools" mkdir "dist\PhoneScreen\tools"
+copy /y "build_out\dist\PhoneScreen.exe" "dist\PhoneScreen\" >nul
+copy /y "app.ico" "dist\PhoneScreen\" >nul
+xcopy /e /i /y "tools\scrcpy" "dist\PhoneScreen\tools\scrcpy" >nul
+rmdir /s /q build_out
+
+echo.
+echo Готово: dist\PhoneScreen\PhoneScreen.exe
+pause
