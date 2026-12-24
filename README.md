@@ -12,7 +12,7 @@ GUI-обёртка над [scrcpy](https://github.com/Genymobile/scrcpy) 5.2 в 
 2. Установите зависимости: `pip install customtkinter pillow`.
 3. Запустите `run.bat`.
 
-Пересобрать exe: `build.bat` (нужен `pip install pyinstaller`) — результат появится в `dist\PhoneScreen\`.
+Пересобрать exe: `build.bat` (нужен `pip install pyinstaller`) — результат появится в `dist\PhoneScreen\`, а готовый архив для релиза — `dist\PhoneScreen-win64.zip`. Личные `settings.json` (IP/порт телефона) в архив не попадают: скрипт удаляет их перед упаковкой.
 
 ## Запуск
 
