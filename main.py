@@ -70,12 +70,19 @@ DEFAULT_SETTINGS = {
     "audio_codec": "raw",
     "audio_buffer": "40",
     "audio_output_buffer": "30",
+    "audio_source": "output",
     "control_mode": "sdk",
     "auto_reconnect": True,
 }
 
 AUDIO_CODECS = {"PCM (raw)": "raw", "Opus": "opus"}
 AUDIO_CODEC_LABELS = {v: k for k, v in AUDIO_CODECS.items()}
+
+AUDIO_SOURCES = {
+    "output — весь звук (телефон молчит)": "output",
+    "playback — захват воспроизведения": "playback",
+}
+AUDIO_SOURCE_LABELS = {v: k for k, v in AUDIO_SOURCES.items()}
 
 CONTROL_MODES = {
     "Обычное (SDK)": "sdk",
@@ -328,6 +335,7 @@ class App(ctk.CTk):
             "audio_codec": AUDIO_CODECS.get(self.audio_codec_var.get(), "raw"),
             "audio_buffer": self.audio_buffer_var.get().strip(),
             "audio_output_buffer": self.audio_output_buffer_var.get().strip(),
+            "audio_source": AUDIO_SOURCES.get(self.audio_source_var.get(), "output"),
             "control_mode": CONTROL_MODES.get(self.control_var.get(), "sdk"),
             "auto_reconnect": bool(self.auto_reconnect_var.get()),
         }
@@ -445,6 +453,7 @@ class App(ctk.CTk):
         self.audio_codec_var = tk.StringVar(value="PCM (raw)")
         self.audio_buffer_var = tk.StringVar(value="40")
         self.audio_output_buffer_var = tk.StringVar(value="30")
+        self.audio_source_var = tk.StringVar(value="output — весь звук (телефон молчит)")
         self.control_var = tk.StringVar(value="Обычное (SDK)")
         self.status_var = tk.StringVar(value="Остановлен")
 
@@ -541,18 +550,21 @@ class App(ctk.CTk):
         self._make_combobox(audio, self.audio_output_buffer_var, ["10", "20", "30", "40", "50", "60", "80"],
                             width=72, height=32, state="normal").pack(side="left", padx=(5, 4))
         ctk.CTkLabel(audio, text="мс", font=self.f_small, text_color=MUTED).pack(side="left", padx=(0, 14))
-        ctk.CTkLabel(audio, text="треск? увеличьте буфер и выход или смените кодек",
-                     font=self.f_small, text_color=MUTED).pack(side="left")
-
+        source_row = ctk.CTkFrame(qual, fg_color="transparent")
+        source_row.pack(fill="x", pady=(6, 0))
+        ctk.CTkLabel(source_row, text="Источник", font=self.f_small, text_color=MUTED).pack(side="left", padx=(0, 8))
+        self._make_combobox(source_row, self.audio_source_var, list(AUDIO_SOURCES.keys()),
+                            width=292, height=32).pack(side="left", padx=(0, 14))
         self.dup_check = ctk.CTkCheckBox(
-            qual,
-            text="Оставлять звук и на телефоне  (дублирование; часть приложений с защитой от захвата может быть не слышна)",
+            source_row,
+            text="Дублировать звук на телефоне  (работает только с playback)",
             variable=self.dup_var, onvalue=True, offvalue=False, height=26,
             checkbox_width=20, checkbox_height=20, corner_radius=6, border_width=2,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, border_color="#6d6f78",
             checkmark_color="#ffffff", text_color=TEXT2, font=self.f_small,
         )
-        self.dup_check.pack(anchor="w", pady=(6, 0))
+        self.dup_check.pack(side="left")
+        self.audio_source_var.trace_add("write", lambda *_: self._on_audio_source_change())
 
         control = ctk.CTkFrame(qual, fg_color="transparent")
         control.pack(fill="x", pady=(6, 0))
@@ -626,7 +638,10 @@ class App(ctk.CTk):
         self.audio_codec_var.set(AUDIO_CODEC_LABELS.get(s.get("audio_codec", "raw"), "PCM (raw)"))
         self.audio_buffer_var.set(str(s.get("audio_buffer", "40")))
         self.audio_output_buffer_var.set(str(s.get("audio_output_buffer", "30")))
+        source = s.get("audio_source", "playback" if s.get("dup_audio") else "output")
+        self.audio_source_var.set(AUDIO_SOURCE_LABELS.get(source, AUDIO_SOURCE_LABELS["output"]))
         self.control_var.set(CONTROL_LABELS.get(s.get("control_mode", "sdk"), "Обычное (SDK)"))
+        self._on_audio_source_change()
         self._on_profile_change()
 
     # ---------- логи и очередь событий ----------
@@ -839,6 +854,10 @@ class App(ctk.CTk):
 
     # ---------- профиль и запуск ----------
 
+    def _on_audio_source_change(self) -> None:
+        is_playback = AUDIO_SOURCES.get(self.audio_source_var.get(), "output") == "playback"
+        self.dup_check.configure(state="normal" if is_playback else "disabled")
+
     def _on_profile_change(self) -> None:
         is_custom = self.profile_var.get() == "custom"
         for e in self._custom_entries:
@@ -899,8 +918,11 @@ class App(ctk.CTk):
         # --stay-awake несовместим с --no-control (scrcpy завершается с ошибкой)
         if control != "off":
             args.append("--stay-awake")
-        if self.dup_var.get():
-            args += ["--audio-source=playback", "--audio-dup"]
+        audio_source = AUDIO_SOURCES.get(self.audio_source_var.get(), "output")
+        if audio_source == "playback":
+            args += ["--audio-source=playback"]
+            if self.dup_var.get():
+                args += ["--audio-dup"]
         else:
             args += ["--audio-source=output"]
         if key == "low":
