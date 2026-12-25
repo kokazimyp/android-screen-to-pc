@@ -69,11 +69,20 @@ DEFAULT_SETTINGS = {
     "serial": "",
     "audio_codec": "raw",
     "audio_buffer": "40",
+    "audio_output_buffer": "30",
+    "control_mode": "sdk",
     "auto_reconnect": True,
 }
 
 AUDIO_CODECS = {"PCM (raw)": "raw", "Opus": "opus"}
 AUDIO_CODEC_LABELS = {v: k for k, v in AUDIO_CODECS.items()}
+
+CONTROL_MODES = {
+    "Обычное (SDK)": "sdk",
+    "UHID (обход Xiaomi)": "uhid",
+    "Выкл — только просмотр": "off",
+}
+CONTROL_LABELS = {v: k for k, v in CONTROL_MODES.items()}
 
 PROFILES = {
     "low": dict(
@@ -258,8 +267,8 @@ class App(ctk.CTk):
         self._set_window_icon()
         self._build_ui()
         self._apply_settings()
-        self._center(920, 950)
-        self.minsize(860, 880)
+        self._center(940, 985)
+        self.minsize(900, 920)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(80, self._poll)
 
@@ -317,6 +326,8 @@ class App(ctk.CTk):
             "serial": self._current_serial() or self.settings.get("serial", ""),
             "audio_codec": AUDIO_CODECS.get(self.audio_codec_var.get(), "raw"),
             "audio_buffer": self.audio_buffer_var.get().strip(),
+            "audio_output_buffer": self.audio_output_buffer_var.get().strip(),
+            "control_mode": CONTROL_MODES.get(self.control_var.get(), "sdk"),
             "auto_reconnect": bool(self.auto_reconnect_var.get()),
         }
         try:
@@ -432,6 +443,8 @@ class App(ctk.CTk):
         self.auto_reconnect_var = tk.BooleanVar(value=True)
         self.audio_codec_var = tk.StringVar(value="PCM (raw)")
         self.audio_buffer_var = tk.StringVar(value="40")
+        self.audio_output_buffer_var = tk.StringVar(value="30")
+        self.control_var = tk.StringVar(value="Обычное (SDK)")
         self.status_var = tk.StringVar(value="Остановлен")
 
         # ===== 1. Подключение =====
@@ -484,8 +497,8 @@ class App(ctk.CTk):
             font=self.f_small, text_color=MUTED, wraplength=810, justify="left", anchor="w",
         ).grid(row=6, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
-        # ===== 2. Качество и звук =====
-        qual = self._make_card(root, "Качество и звук")
+        # ===== 2. Качество, звук и управление =====
+        qual = self._make_card(root, "Качество, звук и управление")
 
         self.profile_rows: dict[str, ProfileRow] = {}
         for i, key in enumerate(("low", "balanced", "quality", "custom")):
@@ -513,7 +526,7 @@ class App(ctk.CTk):
         ctk.CTkLabel(custom, text="px", font=self.f_small, text_color=MUTED).pack(side="left")
 
         audio = ctk.CTkFrame(qual, fg_color="transparent")
-        audio.pack(fill="x", pady=(10, 0))
+        audio.pack(fill="x", pady=(8, 0))
         ctk.CTkLabel(audio, text="Звук", font=self.f_body_bold, text_color=TEXT, height=24).pack(side="left", padx=(0, 12))
         ctk.CTkLabel(audio, text="кодек", font=self.f_small, text_color=MUTED).pack(side="left")
         self._make_combobox(audio, self.audio_codec_var, list(AUDIO_CODECS.keys()), width=112, height=32).pack(
@@ -521,8 +534,13 @@ class App(ctk.CTk):
         )
         ctk.CTkLabel(audio, text="буфер", font=self.f_small, text_color=MUTED).pack(side="left")
         self._make_combobox(audio, self.audio_buffer_var, ["30", "40", "50", "60", "80", "100"],
-                            width=72, height=32, state="normal").pack(side="left", padx=(5, 6))
-        ctk.CTkLabel(audio, text="мс  —  больше = меньше треска, но звук чуть позже",
+                            width=72, height=32, state="normal").pack(side="left", padx=(5, 4))
+        ctk.CTkLabel(audio, text="мс", font=self.f_small, text_color=MUTED).pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(audio, text="выход", font=self.f_small, text_color=MUTED).pack(side="left")
+        self._make_combobox(audio, self.audio_output_buffer_var, ["10", "20", "30", "40", "50", "60", "80"],
+                            width=72, height=32, state="normal").pack(side="left", padx=(5, 4))
+        ctk.CTkLabel(audio, text="мс", font=self.f_small, text_color=MUTED).pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(audio, text="треск? увеличьте буфер и выход или смените кодек",
                      font=self.f_small, text_color=MUTED).pack(side="left")
 
         self.dup_check = ctk.CTkCheckBox(
@@ -533,7 +551,17 @@ class App(ctk.CTk):
             fg_color=ACCENT, hover_color=ACCENT_HOVER, border_color="#6d6f78",
             checkmark_color="#ffffff", text_color=TEXT2, font=self.f_small,
         )
-        self.dup_check.pack(anchor="w", pady=(8, 0))
+        self.dup_check.pack(anchor="w", pady=(6, 0))
+
+        control = ctk.CTkFrame(qual, fg_color="transparent")
+        control.pack(fill="x", pady=(6, 0))
+        ctk.CTkLabel(control, text="Управление с ПК", font=self.f_body_bold, text_color=TEXT,
+                     height=24).pack(side="left", padx=(0, 12))
+        self._make_combobox(control, self.control_var, list(CONTROL_MODES.keys()), width=190, height=32).pack(
+            side="left", padx=(0, 12)
+        )
+        ctk.CTkLabel(control, text="UHID: мышь захватывается, LAlt — вернуть курсор; без ошибок INJECT_EVENTS на Xiaomi",
+                     font=self.f_small, text_color=MUTED).pack(side="left")
 
         # ===== 3. Стрим =====
         stream = self._make_card(root, "Стрим", expand=True)
@@ -562,7 +590,7 @@ class App(ctk.CTk):
         self.status_label.pack(side="right", padx=(0, 4))
 
         self.log_text = ctk.CTkTextbox(
-            stream, height=100, corner_radius=10, border_width=1, border_color=INPUT_BORDER,
+            stream, height=80, corner_radius=10, border_width=1, border_color=INPUT_BORDER,
             fg_color=INPUT, text_color="#dbdee1", font=self.f_mono, wrap="word",
             scrollbar_button_color="#3f4147", scrollbar_button_hover_color="#5c5f66",
             border_spacing=4,
@@ -596,6 +624,8 @@ class App(ctk.CTk):
         self.auto_reconnect_var.set(bool(s.get("auto_reconnect", True)))
         self.audio_codec_var.set(AUDIO_CODEC_LABELS.get(s.get("audio_codec", "raw"), "PCM (raw)"))
         self.audio_buffer_var.set(str(s.get("audio_buffer", "40")))
+        self.audio_output_buffer_var.set(str(s.get("audio_output_buffer", "30")))
+        self.control_var.set(CONTROL_LABELS.get(s.get("control_mode", "sdk"), "Обычное (SDK)"))
         self._on_profile_change()
 
     # ---------- логи и очередь событий ----------
@@ -834,6 +864,13 @@ class App(ctk.CTk):
         except ValueError:
             raise ValueError("Аудио-буфер: целое число от 5 до 500 мс.")
 
+        try:
+            audio_output_buffer = int(self.audio_output_buffer_var.get().strip())
+            if not (5 <= audio_output_buffer <= 200):
+                raise ValueError
+        except ValueError:
+            raise ValueError("Выходной аудио-буфер: целое число от 5 до 200 мс.")
+
         if key == "custom":
             try:
                 fps = int(self.fps_var.get())
@@ -854,7 +891,7 @@ class App(ctk.CTk):
             f"--video-bit-rate={bitrate}",
             f"--audio-codec={audio_codec}",
             f"--audio-buffer={audio_buffer}",
-            "--audio-output-buffer=10",
+            f"--audio-output-buffer={audio_output_buffer}",
             f"--video-buffer={video_buffer}",
             "--stay-awake",
         ]
@@ -864,6 +901,11 @@ class App(ctk.CTk):
             args += ["--audio-source=output"]
         if key == "low":
             args += ["--print-fps"]
+        control = CONTROL_MODES.get(self.control_var.get(), "sdk")
+        if control == "uhid":
+            args += ["--keyboard=uhid", "--mouse=uhid"]
+        elif control == "off":
+            args += ["--no-control"]
         return args
 
     def _launch(self, serial: str, args: list[str]) -> bool:
