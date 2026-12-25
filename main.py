@@ -254,6 +254,7 @@ class App(ctk.CTk):
         self._reconnect_attempt = 0
         self._reconnect_after_id: str | None = None
         self._last_serial: str | None = None
+        self._fatal_config_error = False
 
         # шрифты
         self.f_title = ctk.CTkFont(family=FONT, size=22, weight="bold")
@@ -882,6 +883,7 @@ class App(ctk.CTk):
                 raise ValueError("Проверьте свои параметры: FPS 1–240, битрейт 0.5–200 Мбит/с, сторона 1–4096 px.")
             bitrate = f"{bitrate_m:g}M"
 
+        control = CONTROL_MODES.get(self.control_var.get(), "sdk")
         args = [
             "-s", serial,
             "--window-title=Экран телефона",
@@ -893,15 +895,16 @@ class App(ctk.CTk):
             f"--audio-buffer={audio_buffer}",
             f"--audio-output-buffer={audio_output_buffer}",
             f"--video-buffer={video_buffer}",
-            "--stay-awake",
         ]
+        # --stay-awake несовместим с --no-control (scrcpy завершается с ошибкой)
+        if control != "off":
+            args.append("--stay-awake")
         if self.dup_var.get():
             args += ["--audio-source=playback", "--audio-dup"]
         else:
             args += ["--audio-source=output"]
         if key == "low":
             args += ["--print-fps"]
-        control = CONTROL_MODES.get(self.control_var.get(), "sdk")
         if control == "uhid":
             args += ["--keyboard=uhid", "--mouse=uhid"]
         elif control == "off":
@@ -930,6 +933,7 @@ class App(ctk.CTk):
         self._stopping = False
         self._reconnecting = False
         self._reconnect_attempt = 0
+        self._fatal_config_error = False
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         self._set_status("●  Работает", "#57f287")
         self._set_running_buttons(True)
@@ -963,10 +967,18 @@ class App(ctk.CTk):
             return
         self._launch(serial, args)
 
+    _FATAL_MARKERS = (
+        "cannot request", "unknown option", "unrecognized option",
+        "invalid option", "could not parse", "do not know how",
+    )
+
     def _reader(self, proc: subprocess.Popen) -> None:
         try:
             for line in proc.stdout:  # type: ignore[union-attr]
                 level = "error" if ("ERROR" in line or "error" in line) else "dim"
+                low = line.lower()
+                if "error" in low and any(m in low for m in self._FATAL_MARKERS):
+                    self._fatal_config_error = True
                 self.q.put(("log", line.rstrip(), level))
         except Exception as e:
             self.q.put(("log", f"Ошибка чтения вывода scrcpy: {e}", "error"))
@@ -975,6 +987,14 @@ class App(ctk.CTk):
 
     def _on_scrcpy_exit(self, rc: int) -> None:
         self.proc = None
+        fatal = self._fatal_config_error
+        self._fatal_config_error = False
+        if fatal:
+            # ошибка параметров запуска — переподключение не поможет, только зациклит попытки
+            self._set_running_buttons(False)
+            self._set_status("Остановлен", MUTED)
+            self.log("scrcpy не смог запуститься из-за параметров — проверьте настройки в разделе «Качество, звук и управление».", "error")
+            return
         if not self._stopping and self.auto_reconnect_var.get() and rc != 0 and self._wifi_addr():
             self.log("Соединение потеряно — запускаю автопереподключение…", "info")
             self._begin_reconnect()
