@@ -68,7 +68,7 @@ DEFAULT_SETTINGS = {
     "dup_audio": False,
     "serial": "",
     "audio_codec": "raw",
-    "audio_buffer": "40",
+    "audio_buffer": "100",
     "audio_output_buffer": "30",
     "audio_source": "output",
     "control_mode": "sdk",
@@ -94,23 +94,23 @@ CONTROL_LABELS = {v: k for k, v in CONTROL_MODES.items()}
 PROFILES = {
     "low": dict(
         label="Минимальная задержка",
-        desc="1080p60 · 16 Мбит/с · аудио-буфер 40 мс",
-        fps=60, bitrate="16M", max_size=1920, audio_buffer=40, video_buffer=0,
+        desc="1080p60 · 16 Мбит/с · аудио-буфер 100 мс",
+        fps=60, bitrate="16M", max_size=1920, audio_buffer=100, video_buffer=0,
     ),
     "balanced": dict(
         label="Баланс",
-        desc="1080p60 · 8 Мбит/с · аудио-буфер 50 мс",
-        fps=60, bitrate="8M", max_size=1920, audio_buffer=50, video_buffer=0,
+        desc="1080p60 · 8 Мбит/с · аудио-буфер 120 мс",
+        fps=60, bitrate="8M", max_size=1920, audio_buffer=120, video_buffer=0,
     ),
     "quality": dict(
         label="Качество",
-        desc="1080p60 · 30 Мбит/с · аудио-буфер 60 мс",
-        fps=60, bitrate="30M", max_size=1920, audio_buffer=60, video_buffer=0,
+        desc="1080p60 · 30 Мбит/с · аудио-буфер 150 мс",
+        fps=60, bitrate="30M", max_size=1920, audio_buffer=150, video_buffer=0,
     ),
     "custom": dict(
         label="Свои параметры",
         desc="битрейт, FPS и максимальная сторона вручную",
-        fps=60, bitrate="16M", max_size=1920, audio_buffer=40, video_buffer=0,
+        fps=60, bitrate="16M", max_size=1920, audio_buffer=100, video_buffer=0,
     ),
 }
 
@@ -451,7 +451,7 @@ class App(ctk.CTk):
         self.dup_var = tk.BooleanVar()
         self.auto_reconnect_var = tk.BooleanVar(value=True)
         self.audio_codec_var = tk.StringVar(value="PCM (raw)")
-        self.audio_buffer_var = tk.StringVar(value="40")
+        self.audio_buffer_var = tk.StringVar(value="100")
         self.audio_output_buffer_var = tk.StringVar(value="30")
         self.audio_source_var = tk.StringVar(value="output — весь звук (телефон молчит)")
         self.control_var = tk.StringVar(value="Обычное (SDK)")
@@ -543,13 +543,16 @@ class App(ctk.CTk):
             side="left", padx=(5, 14)
         )
         ctk.CTkLabel(audio, text="буфер", font=self.f_small, text_color=MUTED).pack(side="left")
-        self._make_combobox(audio, self.audio_buffer_var, ["30", "40", "50", "60", "80", "100"],
+        self._make_combobox(audio, self.audio_buffer_var,
+                            ["50", "60", "80", "100", "120", "150", "200"],
                             width=72, height=32, state="normal").pack(side="left", padx=(5, 4))
         ctk.CTkLabel(audio, text="мс", font=self.f_small, text_color=MUTED).pack(side="left", padx=(0, 14))
         ctk.CTkLabel(audio, text="выход", font=self.f_small, text_color=MUTED).pack(side="left")
         self._make_combobox(audio, self.audio_output_buffer_var, ["10", "20", "30", "40", "50", "60", "80"],
                             width=72, height=32, state="normal").pack(side="left", padx=(5, 4))
         ctk.CTkLabel(audio, text="мс", font=self.f_small, text_color=MUTED).pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(audio, text="треск? поднимите буфер до 150–200 мс",
+                     font=self.f_small, text_color=MUTED).pack(side="left")
         source_row = ctk.CTkFrame(qual, fg_color="transparent")
         source_row.pack(fill="x", pady=(6, 0))
         ctk.CTkLabel(source_row, text="Источник", font=self.f_small, text_color=MUTED).pack(side="left", padx=(0, 8))
@@ -636,7 +639,7 @@ class App(ctk.CTk):
         self.dup_var.set(bool(s.get("dup_audio", False)))
         self.auto_reconnect_var.set(bool(s.get("auto_reconnect", True)))
         self.audio_codec_var.set(AUDIO_CODEC_LABELS.get(s.get("audio_codec", "raw"), "PCM (raw)"))
-        self.audio_buffer_var.set(str(s.get("audio_buffer", "40")))
+        self.audio_buffer_var.set(str(s.get("audio_buffer", "100")))
         self.audio_output_buffer_var.set(str(s.get("audio_output_buffer", "30")))
         source = s.get("audio_source", "playback" if s.get("dup_audio") else "output")
         self.audio_source_var.set(AUDIO_SOURCE_LABELS.get(source, AUDIO_SOURCE_LABELS["output"]))
