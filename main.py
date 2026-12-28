@@ -55,6 +55,15 @@ if os.name == "nt":
     _user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
     _dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
     _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+    _user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetWindow.restype = wintypes.HWND
+    _user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    _user32.SetWindowPos.restype = wintypes.BOOL
+    _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetClientRect.restype = wintypes.BOOL
+    _user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    _user32.ClientToScreen.restype = wintypes.BOOL
 else:
     ctypes = None  # type: ignore[assignment]
     wintypes = None  # type: ignore[assignment]
@@ -119,6 +128,7 @@ DEFAULT_SETTINGS = {
     "control_mode": "sdk",
     "auto_reconnect": True,
     "volume": 100,
+    "always_on_top": False,
 }
 
 AUDIO_CODECS = {"PCM (raw)": "raw", "Opus": "opus"}
@@ -352,6 +362,59 @@ def foreground_window() -> int:
     return int(_user32.GetForegroundWindow() or 0)
 
 
+def client_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Область окна без рамки и заголовка в экранных пикселях."""
+    if os.name != "nt":
+        return None
+    rc = wintypes.RECT()
+    if not _user32.GetClientRect(hwnd, ctypes.byref(rc)):
+        return None
+    pt = wintypes.POINT(0, 0)
+    if not _user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+        return None
+    return int(pt.x), int(pt.y), int(pt.x + rc.right), int(pt.y + rc.bottom)
+
+
+def window_is_topmost(hwnd: int) -> bool:
+    if os.name != "nt":
+        return False
+    style = _user32.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE)
+    return bool(style & _WS_EX_TOPMOST)
+
+
+def set_window_topmost(hwnd: int, flag: bool) -> bool:
+    """Закрепить/открепить окно поверх всех. True, если состояние изменилось."""
+    if os.name != "nt" or not hwnd:
+        return False
+    if window_is_topmost(hwnd) == flag:
+        return False
+    flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_NOOWNERZORDER
+    return bool(_user32.SetWindowPos(hwnd, _HWND_TOPMOST if flag else _HWND_NOTOPMOST, 0, 0, 0, 0, flags))
+
+
+def window_above(hwnd: int, other_hwnd: int) -> bool:
+    """True, если окно other_hwnd находится выше окна hwnd в z-порядке."""
+    if os.name != "nt" or not hwnd or not other_hwnd:
+        return False
+    h = hwnd
+    for _ in range(256):
+        h = int(_user32.GetWindow(h, _GW_HWNDPREV) or 0)
+        if not h:
+            return False
+        if h == other_hwnd:
+            return True
+    return False
+
+
+def raise_topmost_overlay(overlay_hwnd: int, stream_hwnd: int) -> None:
+    """Не дать закреплённому окну стрима перекрыть нашу topmost-панель."""
+    if os.name != "nt" or not overlay_hwnd or not stream_hwnd:
+        return
+    if not window_above(stream_hwnd, overlay_hwnd):
+        flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_NOOWNERZORDER
+        _user32.SetWindowPos(overlay_hwnd, _HWND_TOPMOST, 0, 0, 0, 0, flags)
+
+
 class ProfileRow(ctk.CTkFrame):
     """Строка-«пилюля» выбора профиля со скруглением и подсветкой."""
 
@@ -426,6 +489,14 @@ OVERLAY_KEY = "#010203"  # цвет-ключ прозрачности для с�
 _GWL_EXSTYLE = -20
 _WS_EX_NOACTIVATE = 0x08000000
 _WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_TOPMOST = 0x00000008
+_GW_HWNDPREV = 3
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+_SWP_NOOWNERZORDER = 0x0200
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
 
 
 class VolumeOverlay(tk.Toplevel):
@@ -606,6 +677,178 @@ class VolumeOverlay(tk.Toplevel):
             self._last_hover = now
         if self._dragging or (now - self._last_hover) < self.HIDE_DELAY:
             self._show(x, y)
+            raise_topmost_overlay(self._overlay_hwnd, hwnd)
+        else:
+            self._hide()
+
+
+class PinOverlay(tk.Toplevel):
+    """Кнопка-булавка в правом верхнем углу окна scrcpy: закрепить поверх всех окон.
+
+    Когда окно не закреплено — появляется при наведении на верхнюю часть окна
+    стрима и прячется после ухода курсора. Когда закреплено — видна постоянно
+    и подсвечена. Фокус у scrcpy не забирает.
+    """
+
+    SHOW_ZONE = 64      # высота «горячей» зоны у верхнего края окна стрима, px
+    HIDE_DELAY = 1.3    # секунд без наведения до скрытия
+    TICK_MS = 40
+
+    def __init__(self, app: "App") -> None:
+        super().__init__(app)
+        self.app = app
+        self.withdraw()
+        self.overrideredirect(True)
+        self.configure(bg=OVERLAY_KEY)
+        for option, value in (("-transparentcolor", OVERLAY_KEY), ("-topmost", True), ("-alpha", 0.96)):
+            try:
+                self.wm_attributes(option, value)
+            except tk.TclError:
+                pass
+
+        self._stream_hwnd = 0
+        self._stream_pid = 0
+        self._overlay_hwnd = 0
+        self._visible = False
+        self._last_hover = 0.0
+        self._geom = ""
+
+        self.btn = ctk.CTkButton(
+            self, text="📌  Поверх всех окон", command=app.toggle_topmost,
+            width=190, height=34, corner_radius=17, border_width=0,
+            fg_color=PANEL, hover_color=ROW_SELECTED, text_color=TEXT2,
+            font=ctk.CTkFont(family=FONT, size=12, weight="bold"), bg_color=OVERLAY_KEY,
+        )
+        self.btn.pack(padx=2, pady=2)
+        self.btn.bind("<Enter>", self._on_hover)
+
+        self.update_idletasks()
+        self._panel_w = max(1, self.winfo_reqwidth())
+        self._panel_h = max(1, self.winfo_reqheight())
+        self._apply_no_activate()
+        self._refresh()
+        self.after(self.TICK_MS, self._tick)
+
+    # --- состояние ---
+
+    def _refresh(self) -> None:
+        pinned = bool(self.app.always_on_top_var.get())
+        if pinned:
+            self.btn.configure(text="📌  Закреплено", fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                               text_color="#ffffff")
+        else:
+            self.btn.configure(text="📌  Поверх всех окон", fg_color=PANEL, hover_color=ROW_SELECTED,
+                               text_color=TEXT2)
+
+    def _on_hover(self, _event=None) -> None:
+        self._last_hover = time.monotonic()
+
+    # --- Win32 ---
+
+    def _apply_no_activate(self) -> None:
+        if os.name != "nt":
+            return
+        try:
+            child = int(self.winfo_id())
+            hwnd = int(_user32.GetParent(child) or 0) or child
+            style = _user32.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE)
+            _user32.SetWindowLongPtrW(hwnd, _GWL_EXSTYLE, style | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW)
+            self._overlay_hwnd = hwnd
+        except Exception:
+            pass
+
+    def _show(self, x: int, y: int) -> None:
+        geom = f"{self._panel_w}x{self._panel_h}+{x}+{y}"
+        if not self._visible:
+            self.geometry(geom)
+            self._geom = geom
+            self.wm_deiconify()
+            try:
+                self.wm_attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            self._apply_no_activate()
+            self._visible = True
+        elif geom != self._geom:
+            self.geometry(geom)
+            self._geom = geom
+
+    def _hide(self) -> None:
+        if self._visible:
+            self.withdraw()
+            self._visible = False
+
+    # --- слежение за окном стрима ---
+
+    def _tick(self) -> None:
+        try:
+            self._update()
+        except Exception:
+            pass
+        try:
+            self.after(self.TICK_MS, self._tick)
+        except tk.TclError:
+            pass
+
+    def _update(self) -> None:
+        if os.name != "nt":
+            return
+        proc = self.app.proc
+        if proc is None or proc.poll() is not None:
+            self._stream_pid = 0
+            self._stream_hwnd = 0
+            self._hide()
+            return
+
+        pid = proc.pid
+        if pid != self._stream_pid:
+            self._stream_pid = pid
+            self._stream_hwnd = 0
+        hwnd = self._stream_hwnd
+        if hwnd and (not _user32.IsWindow(hwnd) or not _user32.IsWindowVisible(hwnd)):
+            hwnd = 0
+        if not hwnd:
+            hwnd = find_stream_window(pid) or 0
+            self._stream_hwnd = hwnd
+        if not hwnd:
+            self._hide()
+            return
+
+        # закрепление: применяем/снимаем, в том числе к новому окну после переподключения
+        pinned = bool(self.app.always_on_top_var.get())
+        try:
+            changed = set_window_topmost(hwnd, pinned)
+        except Exception:
+            changed = False
+        if changed and self.app.proc is not None:
+            self.app.q.put(("log", "Окно стрима закреплено поверх всех окон." if pinned
+                            else "Окно стрима откреплено.", "dim"))
+
+        fg = foreground_window()
+        if _user32.IsIconic(hwnd) or (fg != hwnd and fg != self._overlay_hwnd):
+            self._hide()
+            return
+        crect = client_rect(hwnd)
+        if crect is None:
+            self._hide()
+            return
+        cl, ct, cr, cb = crect
+        x = max(cl + 8, cr - self._panel_w - 10)
+        y = ct + 10
+        wrect = window_rect(hwnd)
+        if wrect is not None:
+            x = max(wrect[0] + 4, min(x, wrect[2] - self._panel_w - 4))
+            y = max(wrect[1] + 4, y)
+
+        cx, cy = cursor_pos()
+        in_zone = (cl <= cx < cr) and (ct <= cy < ct + self.SHOW_ZONE)
+        over_panel = (x - 6) <= cx < (x + self._panel_w + 6) and (y - 6) <= cy < (y + self._panel_h + 6)
+        now = time.monotonic()
+        if in_zone or over_panel:
+            self._last_hover = now
+        if pinned or (now - self._last_hover) < self.HIDE_DELAY:
+            self._show(x, y)
+            raise_topmost_overlay(self._overlay_hwnd, hwnd)
         else:
             self._hide()
 
@@ -627,6 +870,7 @@ class App(ctk.CTk):
         self._volume_apply_after_id: str | None = None
         self._volume_save_after_id: str | None = None
         self.volume_overlay: VolumeOverlay | None = None
+        self.pin_overlay: PinOverlay | None = None
 
         # автопереподключение
         self._stopping = False
@@ -651,6 +895,7 @@ class App(ctk.CTk):
         self._center(940, 985)
         self.minsize(900, 920)
         self.volume_overlay = VolumeOverlay(self)
+        self.pin_overlay = PinOverlay(self)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(80, self._poll)
 
@@ -713,6 +958,7 @@ class App(ctk.CTk):
             "control_mode": CONTROL_MODES.get(self.control_var.get(), "sdk"),
             "auto_reconnect": bool(self.auto_reconnect_var.get()),
             "volume": int(round(self.volume_var.get())),
+            "always_on_top": bool(self.always_on_top_var.get()),
         }
         try:
             SETTINGS_FILE.write_text(
@@ -833,6 +1079,7 @@ class App(ctk.CTk):
         self.status_var = tk.StringVar(value="Остановлен")
         self.volume_var = tk.DoubleVar(value=100.0)
         self.volume_label_var = tk.StringVar(value="100 %")
+        self.always_on_top_var = tk.BooleanVar(value=False)
         self.volume_var.trace_add("write", self._on_volume_var_change)
 
         # ===== 1. Подключение =====
@@ -979,6 +1226,15 @@ class App(ctk.CTk):
         )
         self.auto_check.pack(side="left", padx=(10, 0))
 
+        self.topmost_check = ctk.CTkCheckBox(
+            bar, text="Поверх всех окон", variable=self.always_on_top_var,
+            onvalue=True, offvalue=False, height=26, checkbox_width=20, checkbox_height=20,
+            corner_radius=6, border_width=2, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            border_color="#6d6f78", checkmark_color="#ffffff", text_color=TEXT2,
+            font=self.f_small, command=self._on_topmost_toggle,
+        )
+        self.topmost_check.pack(side="left", padx=(10, 0))
+
         self.status_label = ctk.CTkLabel(bar, textvariable=self.status_var, font=self.f_body_bold,
                                          text_color=MUTED, height=24)
         self.status_label.pack(side="right", padx=(0, 4))
@@ -1033,6 +1289,7 @@ class App(ctk.CTk):
         self.max_size_var.set(s.get("max_size", "1920"))
         self.dup_var.set(bool(s.get("dup_audio", False)))
         self.auto_reconnect_var.set(bool(s.get("auto_reconnect", True)))
+        self.always_on_top_var.set(bool(s.get("always_on_top", False)))
         self.audio_codec_var.set(AUDIO_CODEC_LABELS.get(s.get("audio_codec", "raw"), "PCM (raw)"))
         self.audio_buffer_var.set(str(s.get("audio_buffer", "100")))
         self.audio_output_buffer_var.set(str(s.get("audio_output_buffer", "30")))
@@ -1110,6 +1367,23 @@ class App(ctk.CTk):
                 except Exception:
                     pass
                 setattr(self, attr, None)
+
+    def toggle_topmost(self) -> None:
+        """Переключить «поверх всех окон» (вызывается булавкой в окне стрима)."""
+        self.always_on_top_var.set(not bool(self.always_on_top_var.get()))
+        self._on_topmost_toggle()
+
+    def _on_topmost_toggle(self) -> None:
+        pinned = bool(self.always_on_top_var.get())
+        if self.pin_overlay is not None:
+            self.pin_overlay._refresh()
+            hwnd = self.pin_overlay._stream_hwnd
+            if hwnd and self.proc is not None and self.proc.poll() is None:
+                try:
+                    set_window_topmost(hwnd, pinned)
+                except Exception:
+                    pass
+        self._save_settings()
 
     def _attach_volume(self, pid: int) -> None:
         """После запуска scrcpy дождаться его аудио-сессии и применить громкость."""
@@ -1405,6 +1679,8 @@ class App(ctk.CTk):
             args += ["--keyboard=uhid", "--mouse=uhid"]
         elif control == "off":
             args += ["--no-control"]
+        if self.always_on_top_var.get():
+            args.append("--always-on-top")
         return args
 
     def _launch(self, serial: str, args: list[str]) -> bool:
