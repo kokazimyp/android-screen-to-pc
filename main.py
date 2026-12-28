@@ -16,6 +16,51 @@ from tkinter import messagebox
 
 import customtkinter as ctk
 
+try:
+    import comtypes as _comtypes
+    from pycaw.pycaw import AudioUtilities as _AudioUtilities
+    HAS_AUDIO_API = True
+except Exception:  # библиотека не установлена — приложение продолжает работать без регулировки громкости
+    _comtypes = None
+    _AudioUtilities = None
+    HAS_AUDIO_API = False
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _dwmapi = ctypes.WinDLL("dwmapi")
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    _user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
+    _user32.IsWindow.argtypes = [wintypes.HWND]
+    _user32.IsWindow.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = wintypes.BOOL
+    _user32.GetParent.argtypes = [wintypes.HWND]
+    _user32.GetParent.restype = wintypes.HWND
+    _user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    _user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    _user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    _dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+else:
+    ctypes = None  # type: ignore[assignment]
+    wintypes = None  # type: ignore[assignment]
+    _user32 = None
+    _dwmapi = None
+
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
 else:
@@ -73,6 +118,7 @@ DEFAULT_SETTINGS = {
     "audio_source": "output",
     "control_mode": "sdk",
     "auto_reconnect": True,
+    "volume": 100,
 }
 
 AUDIO_CODECS = {"PCM (raw)": "raw", "Opus": "opus"}
@@ -174,6 +220,138 @@ def is_ip_port(value: str | None) -> bool:
     return bool(host) and host.replace(".", "").isdigit() and port.isdigit()
 
 
+# ---------- громкость звука стрима (Windows Core Audio) ----------
+
+def _set_session_volume(pid: int, percent: float) -> bool:
+    """Выставить громкость аудио-сессии процесса pid (0–100). True — сессия найдена."""
+    if not HAS_AUDIO_API:
+        return False
+    try:
+        sessions = [s for s in _AudioUtilities.GetAllSessions() if s.ProcessId == pid]
+    except Exception:
+        return False
+    level = max(0.0, min(1.0, float(percent) / 100.0))
+    applied = False
+    for session in sessions:
+        try:
+            session.SimpleAudioVolume.SetMasterVolume(level, None)
+            applied = True
+        except Exception:
+            pass
+    return applied
+
+
+class VolumeWorker:
+    """Фоновый поток: применяет громкость к аудио-сессии scrcpy, дожидаясь её появления."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._pid: int | None = None
+        self._level = 100.0
+        self._retry_until = 0.0
+        self._thread: threading.Thread | None = None
+
+    def set(self, pid: int, level: float, retry_for: float = 0.0) -> None:
+        if not HAS_AUDIO_API:
+            return
+        with self._cond:
+            self._pid = pid
+            self._level = float(level)
+            self._retry_until = time.monotonic() + retry_for
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+            self._cond.notify()
+
+    def reset(self) -> None:
+        with self._cond:
+            self._pid = None
+            self._cond.notify()
+
+    def _run(self) -> None:
+        try:
+            _comtypes.CoInitialize()
+        except Exception:
+            return
+        try:
+            while True:
+                with self._cond:
+                    while self._pid is None:
+                        self._cond.wait()
+                    pid, level, retry_until = self._pid, self._level, self._retry_until
+                applied = _set_session_volume(pid, level)
+                with self._cond:
+                    if self._pid != pid or self._level != level:
+                        continue  # пришёл новый запрос — применяем его сразу
+                    if applied:
+                        self._pid = None
+                        continue
+                    if time.monotonic() >= retry_until:
+                        self._pid = None  # аудио-сессия так и не появилась
+                        continue
+                    self._cond.wait(timeout=0.2)
+        finally:
+            try:
+                _comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+
+# ---------- Win32: поиск окна scrcpy и его координаты ----------
+
+def find_stream_window(pid: int) -> int | None:
+    """HWND видимого окна, принадлежащего процессу pid."""
+    if os.name != "nt":
+        return None
+    found: list[int] = []
+
+    def callback(hwnd, _lparam):
+        hwnd = int(hwnd or 0)
+        if not hwnd or not _user32.IsWindowVisible(hwnd):
+            return True
+        wpid = wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+        if wpid.value != pid:
+            return True
+        rect = window_rect(hwnd)
+        if rect and (rect[2] - rect[0]) > 40 and (rect[3] - rect[1]) > 40:
+            found.append(hwnd)
+            return False
+        return True
+
+    try:
+        _user32.EnumWindows(_WNDENUMPROC(callback), 0)
+    except Exception:
+        return None
+    return found[0] if found else None
+
+
+def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Видимые границы окна (без невидимой рамки-тени) в экранных пикселях."""
+    if os.name != "nt":
+        return None
+    rect = wintypes.RECT()
+    hr = _dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect))
+    if hr != 0 and not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+
+
+def cursor_pos() -> tuple[int, int]:
+    if os.name != "nt":
+        return 0, 0
+    pt = wintypes.POINT()
+    if not _user32.GetCursorPos(ctypes.byref(pt)):
+        return 0, 0
+    return int(pt.x), int(pt.y)
+
+
+def foreground_window() -> int:
+    if os.name != "nt":
+        return 0
+    return int(_user32.GetForegroundWindow() or 0)
+
+
 class ProfileRow(ctk.CTkFrame):
     """Строка-«пилюля» выбора профиля со скруглением и подсветкой."""
 
@@ -244,6 +422,194 @@ class ProfileRow(ctk.CTkFrame):
         self.lbl.configure(text_color=TEXT if selected else TEXT2)
 
 
+OVERLAY_KEY = "#010203"  # цвет-ключ прозрачности для скруглённых углов оверлея
+_GWL_EXSTYLE = -20
+_WS_EX_NOACTIVATE = 0x08000000
+_WS_EX_TOOLWINDOW = 0x00000080
+
+
+class VolumeOverlay(tk.Toplevel):
+    """Плавающая панель громкости, прилипающая к низу окна scrcpy.
+
+    Появляется при наведении курсора на нижнюю часть окна стрима и сама
+    скрывается через HIDE_DELAY секунд. Не забирает фокус у окна scrcpy.
+    """
+
+    SHOW_ZONE = 64      # высота «горячей» зоны у нижнего края окна стрима, px
+    HIDE_DELAY = 1.3    # секунд без наведения до скрытия
+    TICK_MS = 40
+
+    def __init__(self, app: "App") -> None:
+        super().__init__(app)
+        self.app = app
+        self.withdraw()
+        self.overrideredirect(True)
+        self.configure(bg=OVERLAY_KEY)
+        for option, value in (("-transparentcolor", OVERLAY_KEY), ("-topmost", True), ("-alpha", 0.96)):
+            try:
+                self.wm_attributes(option, value)
+            except tk.TclError:
+                pass
+
+        self._stream_hwnd = 0
+        self._stream_pid = 0
+        self._overlay_hwnd = 0
+        self._visible = False
+        self._dragging = False
+        self._last_hover = 0.0
+        self._geom = ""
+
+        panel = ctk.CTkFrame(self, fg_color=PANEL, bg_color=OVERLAY_KEY, corner_radius=18, border_width=0)
+        panel.pack(padx=2, pady=2)
+        icon = ctk.CTkLabel(
+            panel, text="🔊", font=ctk.CTkFont(family="Segoe UI Emoji", size=13), width=22, height=22,
+            text_color=TEXT2, bg_color=PANEL,
+        )
+        icon.pack(side="left", padx=(12, 6))
+        self.slider = ctk.CTkSlider(
+            panel, from_=0, to=100, number_of_steps=100, variable=app.volume_var,
+            command=app._on_volume_slider, width=180, height=18, corner_radius=9,
+            button_corner_radius=9, button_length=10, border_width=0,
+            fg_color=INPUT, progress_color=ACCENT, button_color=TEXT, button_hover_color="#ffffff",
+            bg_color=PANEL, scroll_step=0.05, hover=True,
+        )
+        self.slider.pack(side="left", padx=(0, 8), pady=10)
+        self.pct = ctk.CTkLabel(
+            panel, textvariable=app.volume_label_var, width=44, height=22,
+            font=ctk.CTkFont(family=FONT, size=12, weight="bold"),
+            text_color=TEXT, bg_color=PANEL, anchor="e",
+        )
+        self.pct.pack(side="left", padx=(0, 12))
+
+        for w in (panel, icon, self.pct):
+            w.bind("<Enter>", self._on_hover)
+            w.bind("<MouseWheel>", self._on_wheel)
+        self.slider.bind("<Enter>", self._on_hover)
+        self.slider.bind("<ButtonPress-1>", self._on_press, add="+")
+        self.slider.bind("<ButtonRelease-1>", self._on_release, add="+")
+
+        self.update_idletasks()
+        self._panel_w = max(1, self.winfo_reqwidth())
+        self._panel_h = max(1, self.winfo_reqheight())
+        self._apply_no_activate()
+        self.after(self.TICK_MS, self._tick)
+
+    # --- события панели ---
+
+    def _on_hover(self, _event=None) -> None:
+        self._last_hover = time.monotonic()
+
+    def _on_press(self, _event=None) -> None:
+        self._dragging = True
+        self._last_hover = time.monotonic()
+
+    def _on_release(self, _event=None) -> None:
+        self._dragging = False
+        self._last_hover = time.monotonic()
+
+    def _on_wheel(self, event):
+        self.app.step_volume(5 if event.delta > 0 else -5)
+        return "break"
+
+    # --- Win32 ---
+
+    def _apply_no_activate(self) -> None:
+        if os.name != "nt":
+            return
+        try:
+            child = int(self.winfo_id())
+            hwnd = int(_user32.GetParent(child) or 0) or child
+            style = _user32.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE)
+            _user32.SetWindowLongPtrW(hwnd, _GWL_EXSTYLE, style | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW)
+            self._overlay_hwnd = hwnd
+        except Exception:
+            pass
+
+    def _show(self, x: int, y: int, force_geom: bool = False) -> None:
+        geom = f"{self._panel_w}x{self._panel_h}+{x}+{y}"
+        if not self._visible:
+            self.geometry(geom)
+            self._geom = geom
+            self.wm_deiconify()
+            try:
+                self.wm_attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            self._apply_no_activate()
+            self._visible = True
+        elif force_geom or geom != self._geom:
+            self.geometry(geom)
+            self._geom = geom
+
+    def _hide(self) -> None:
+        if self._visible:
+            self.withdraw()
+            self._visible = False
+
+    # --- слежение за окном стрима ---
+
+    def _tick(self) -> None:
+        try:
+            self._update()
+        except Exception:
+            pass
+        try:
+            self.after(self.TICK_MS, self._tick)
+        except tk.TclError:
+            pass
+
+    def _update(self) -> None:
+        if os.name != "nt":
+            return
+        proc = self.app.proc
+        if proc is None or proc.poll() is not None:
+            self._stream_pid = 0
+            self._stream_hwnd = 0
+            self._hide()
+            return
+
+        pid = proc.pid
+        if pid != self._stream_pid:
+            self._stream_pid = pid
+            self._stream_hwnd = 0
+        hwnd = self._stream_hwnd
+        if hwnd and (not _user32.IsWindow(hwnd) or not _user32.IsWindowVisible(hwnd)):
+            hwnd = 0
+        if not hwnd:
+            hwnd = find_stream_window(pid) or 0
+            self._stream_hwnd = hwnd
+        if not hwnd:
+            self._hide()
+            return
+
+        fg = foreground_window()
+        if _user32.IsIconic(hwnd) or (fg != hwnd and fg != self._overlay_hwnd):
+            self._hide()
+            return
+        rect = window_rect(hwnd)
+        if rect is None:
+            self._hide()
+            return
+        left, top, right, bottom = rect
+        x = left + (right - left - self._panel_w) // 2
+        y = bottom - self._panel_h - 16
+        if y < top + 4:
+            y = top + 4
+        if x < left + 4:
+            x = left + 4
+
+        cx, cy = cursor_pos()
+        in_zone = (left <= cx < right) and (max(top, bottom - self.SHOW_ZONE) <= cy <= bottom)
+        over_panel = (x - 6) <= cx < (x + self._panel_w + 6) and (y - 6) <= cy < (y + self._panel_h + 6)
+        now = time.monotonic()
+        if in_zone or over_panel:
+            self._last_hover = now
+        if self._dragging or (now - self._last_hover) < self.HIDE_DELAY:
+            self._show(x, y)
+        else:
+            self._hide()
+
+
 class App(ctk.CTk):
     def __init__(self) -> None:
         ctk.set_appearance_mode("dark")
@@ -254,6 +620,13 @@ class App(ctk.CTk):
         self.devices: list[tuple[str, str, str]] = []
         self._display_to_serial: dict[str, str] = {}
         self.settings = self._load_settings()
+
+        # громкость звука стрима на ПК
+        self._volume_worker = VolumeWorker()
+        self._volume_target = 100.0
+        self._volume_apply_after_id: str | None = None
+        self._volume_save_after_id: str | None = None
+        self.volume_overlay: VolumeOverlay | None = None
 
         # автопереподключение
         self._stopping = False
@@ -277,6 +650,7 @@ class App(ctk.CTk):
         self._apply_settings()
         self._center(940, 985)
         self.minsize(900, 920)
+        self.volume_overlay = VolumeOverlay(self)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(80, self._poll)
 
@@ -338,6 +712,7 @@ class App(ctk.CTk):
             "audio_source": AUDIO_SOURCES.get(self.audio_source_var.get(), "output"),
             "control_mode": CONTROL_MODES.get(self.control_var.get(), "sdk"),
             "auto_reconnect": bool(self.auto_reconnect_var.get()),
+            "volume": int(round(self.volume_var.get())),
         }
         try:
             SETTINGS_FILE.write_text(
@@ -456,6 +831,9 @@ class App(ctk.CTk):
         self.audio_source_var = tk.StringVar(value="output — весь звук (телефон молчит)")
         self.control_var = tk.StringVar(value="Обычное (SDK)")
         self.status_var = tk.StringVar(value="Остановлен")
+        self.volume_var = tk.DoubleVar(value=100.0)
+        self.volume_label_var = tk.StringVar(value="100 %")
+        self.volume_var.trace_add("write", self._on_volume_var_change)
 
         # ===== 1. Подключение =====
         conn = self._make_card(root, "Подключение", "беспроводная отладка по Wi-Fi")
@@ -605,6 +983,23 @@ class App(ctk.CTk):
                                          text_color=MUTED, height=24)
         self.status_label.pack(side="right", padx=(0, 4))
 
+        vol = ctk.CTkFrame(stream, fg_color="transparent")
+        vol.pack(fill="x", pady=(8, 0))
+        ctk.CTkLabel(vol, text="Громкость", font=self.f_body_bold, text_color=TEXT,
+                     height=24).pack(side="left")
+        self.volume_slider = ctk.CTkSlider(
+            vol, from_=0, to=100, number_of_steps=100, variable=self.volume_var,
+            command=self._on_volume_slider, width=230, height=18, corner_radius=9,
+            button_corner_radius=9, button_length=10, border_width=0,
+            fg_color=INPUT, progress_color=ACCENT, button_color=TEXT, button_hover_color="#ffffff",
+            bg_color=PANEL, scroll_step=0.05, hover=True,
+        )
+        self.volume_slider.pack(side="left", padx=(12, 10))
+        ctk.CTkLabel(vol, textvariable=self.volume_label_var, font=self.f_body_bold, text_color=TEXT,
+                     width=50, anchor="w", height=24).pack(side="left")
+        ctk.CTkLabel(vol, text="звук стрима на ПК  ·  также внизу окна стрима при наведении",
+                     font=self.f_small, text_color=MUTED, height=24).pack(side="left", padx=(10, 0))
+
         self.log_text = ctk.CTkTextbox(
             stream, height=80, corner_radius=10, border_width=1, border_color=INPUT_BORDER,
             fg_color=INPUT, text_color="#dbdee1", font=self.f_mono, wrap="word",
@@ -644,8 +1039,84 @@ class App(ctk.CTk):
         source = s.get("audio_source", "playback" if s.get("dup_audio") else "output")
         self.audio_source_var.set(AUDIO_SOURCE_LABELS.get(source, AUDIO_SOURCE_LABELS["output"]))
         self.control_var.set(CONTROL_LABELS.get(s.get("control_mode", "sdk"), "Обычное (SDK)"))
+        try:
+            volume = float(s.get("volume", 100))
+        except (TypeError, ValueError):
+            volume = 100.0
+        volume = max(0.0, min(100.0, volume))
+        self.volume_var.set(volume)
+        self._volume_target = float(round(volume))
         self._on_audio_source_change()
         self._on_profile_change()
+
+    # ---------- громкость ----------
+
+    def _on_volume_var_change(self, *_args) -> None:
+        try:
+            value = int(round(float(self.volume_var.get())))
+        except Exception:
+            value = 100
+        self.volume_label_var.set(f"{max(0, min(100, value))} %")
+
+    def _on_volume_slider(self, value: float) -> None:
+        """Пользователь подвинул ползунок (в главном окне или в оверлее)."""
+        level = float(max(0.0, min(100.0, round(float(value)))))
+        try:
+            if abs(float(self.volume_var.get()) - level) > 1e-9:
+                self.volume_var.set(level)
+        except Exception:
+            pass
+        self._volume_target = level
+        self._schedule_volume_apply()
+        self._schedule_volume_save()
+
+    def step_volume(self, delta: float) -> None:
+        current = float(round(self.volume_var.get()))
+        new = max(0.0, min(100.0, current + delta))
+        if new != current:
+            self.volume_var.set(new)
+            self._on_volume_slider(new)
+
+    def _schedule_volume_apply(self, delay_ms: int = 60) -> None:
+        p = self.proc
+        if not p or p.poll() is not None:
+            return
+        if self._volume_apply_after_id is not None:
+            return
+        self._volume_apply_after_id = self.after(delay_ms, self._flush_volume_apply)
+
+    def _flush_volume_apply(self) -> None:
+        self._volume_apply_after_id = None
+        p = self.proc
+        if not p or p.poll() is not None:
+            return
+        self._volume_worker.set(p.pid, self._volume_target)
+
+    def _schedule_volume_save(self, delay_ms: int = 500) -> None:
+        if self._volume_save_after_id is not None:
+            return
+        self._volume_save_after_id = self.after(delay_ms, self._flush_volume_save)
+
+    def _flush_volume_save(self) -> None:
+        self._volume_save_after_id = None
+        self._save_settings()
+
+    def _cancel_volume_timers(self) -> None:
+        for attr in ("_volume_apply_after_id", "_volume_save_after_id"):
+            aid = getattr(self, attr)
+            if aid is not None:
+                try:
+                    self.after_cancel(aid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def _attach_volume(self, pid: int) -> None:
+        """После запуска scrcpy дождаться его аудио-сессии и применить громкость."""
+        if not HAS_AUDIO_API:
+            self.log("Регулировка громкости недоступна: не установлена библиотека pycaw.", "dim")
+            return
+        self._volume_worker.set(pid, self._volume_target, retry_for=15.0)
 
     # ---------- логи и очередь событий ----------
 
@@ -960,6 +1431,7 @@ class App(ctk.CTk):
         self._reconnect_attempt = 0
         self._fatal_config_error = False
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+        self._attach_volume(self.proc.pid)
         self._set_status("●  Работает", "#57f287")
         self._set_running_buttons(True)
         return True
@@ -1012,6 +1484,7 @@ class App(ctk.CTk):
 
     def _on_scrcpy_exit(self, rc: int) -> None:
         self.proc = None
+        self._volume_worker.reset()
         fatal = self._fatal_config_error
         self._fatal_config_error = False
         if fatal:
@@ -1171,6 +1644,8 @@ class App(ctk.CTk):
         self._stopping = True
         self._reconnecting = False
         self._cancel_reconnect_timer()
+        self._cancel_volume_timers()
+        self._volume_worker.reset()
         self._save_settings()
         p = self.proc
         if p and p.poll() is None:

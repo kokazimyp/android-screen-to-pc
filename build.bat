@@ -3,7 +3,7 @@ rem Сборка PhoneScreen.exe (PyInstaller) и портативной пап�
 cd /d "%~dp0"
 
 python -m PyInstaller --noconfirm --clean --onefile --noconsole --name PhoneScreen ^
-  --icon app.ico --collect-all customtkinter ^
+  --icon "%~dp0app.ico" --collect-all customtkinter --collect-all pycaw --collect-all comtypes ^
   --distpath build_out\dist --workpath build_out\work --specpath build_out\spec main.py
 if errorlevel 1 exit /b 1
 
